@@ -31,7 +31,8 @@ from distconv import distconv as distconv_ops
 from torch.distributed.tensor import Replicate, Shard
 
 from ScaFFold.datagen.get_dataset import get_dataset
-from ScaFFold.unet import UNet
+from ScaFFold.unet import UNet, conv3d
+from ScaFFold.unet._rungs import set_dctensor_trace_enabled
 from ScaFFold.unet.conv3d import FastConv3d, _halo_plan
 from ScaFFold.unet.native_compile import bind_native_convolution
 from ScaFFold.utils.config_utils import EXECUTION_MODES
@@ -135,6 +136,35 @@ def wrap_model_ddp(model, device, ps):
         device_ids=ddp_device_ids,
         output_device=ddp_output_device,
     )
+
+
+def _prime_triton_compile_rungs():
+    """Resolve lazy Triton checks before a full-graph trace starts."""
+    from ScaFFold.unet import group_norm
+
+    group_norm._get_triton_module().triton_available()
+    group_norm._triton_kernel_failures()
+    group_norm._compiled_kernel_failures()
+
+
+def _select_native_outconv(model):
+    """Use the output convolution's native path without replacing its weights."""
+    outconv = model.up_list[-1].conv
+    outconv.forward = outconv._miopen_forward
+
+
+def _select_opaque_outconv_weight_gradient(model):
+    """Keep OutConv on Triton with an opaque compiled weight-gradient op."""
+    outconv = model.up_list[-1].conv
+    if (
+        outconv.kernel_size != (1, 1, 1)
+        or outconv.stride != (1, 1, 1)
+        or outconv.padding != (0, 0, 0)
+        or outconv.dilation != (1, 1, 1)
+        or outconv.groups != 1
+    ):
+        raise ValueError("opaque OutConv weight gradient requires a 1x1x1 Conv3d")
+    outconv._compile_opaque_weight_gradient = True
 
 
 def _native_group_norm_decompositions():
@@ -244,6 +274,8 @@ def compile_unsharded_forward(
     *,
     fullgraph=False,
     backend=None,
+    outconv_native=False,
+    outconv_opaque_weight=False,
     compile_loss=False,
     parallel_strategy=None,
     amp_enabled=False,
@@ -251,14 +283,32 @@ def compile_unsharded_forward(
     """Compile the local U-Net while preserving its DCTensor API.
 
     In block mode, the output convolution remains eager. In fullgraph mode it
-    joins the U-Net graph. The DCTensor conversion pair stays outside the local
-    graph. With ``compile_loss``, fullgraph training also includes CE and Dice,
-    while block mode compiles the loss separately after the model blocks.
-    Validation keeps the logits-returning forward. Spatial shard counts must all be one;
+    joins the U-Net graph. ``outconv_native`` selects native Conv3d, while
+    ``outconv_opaque_weight`` keeps its Triton forward and gradients but hides
+    the weight-gradient launch from Inductor's backward scheduler. The
+    DCTensor conversion pair stays outside the local graph. With
+    ``compile_loss``, fullgraph training also includes CE and Dice, while block
+    mode compiles the loss separately after the model blocks. Validation keeps
+    the logits-returning forward. Spatial shard counts must all be one;
     config validates that.
     """
+    if outconv_native and outconv_opaque_weight:
+        raise ValueError("outconv_native and outconv_opaque_weight are exclusive")
     if compile_loss and parallel_strategy is None:
         raise ValueError("compile_loss requires parallel_strategy")
+    if outconv_native:
+        if not fullgraph:
+            raise ValueError("outconv_native requires fullgraph=True")
+        _select_native_outconv(model)
+    if outconv_opaque_weight:
+        if not fullgraph:
+            raise ValueError("outconv_opaque_weight requires fullgraph=True")
+        _select_opaque_outconv_weight_gradient(model)
+    # FastGroupNorm checks Triton availability on its first GPU call. Resolve
+    # that importlib.find_spec lookup before Dynamo traces the first block;
+    # fullgraph compilation cannot trace it. Resolve its lazy exception classes
+    # here too, outside the compiled forward.
+    _prime_triton_compile_rungs()
     compile_kwargs = {"fullgraph": True, "dynamic": False, "recompile_limit": 64}
     compile_kwargs["backend"] = _compile_backend(
         backend,
@@ -426,6 +476,161 @@ def compile_spatial_forward(
     model.forward = forward_with_dctensor_boundary
 
 
+def compile_triton_spatial_forward(
+    model,
+    parallel_strategy,
+    *,
+    backend=None,
+    outconv_native=False,
+    outconv_opaque_weight=False,
+    opaque_p2p=False,
+    compile_loss=False,
+    amp_enabled=False,
+):
+    """Compile the production U-Net on local shards with its halo exchanges.
+
+    The first DCTensor call samples every convolution's validated halo plan and
+    kernel route through the ordinary eager model. After that, DCTensor
+    conversion stays at the model boundary and the complete local U-Net,
+    including each forward and backward halo exchange, runs in one graph.
+    With ``opaque_p2p``, packing and communication execute as eager custom
+    ops within that graph; this avoids PyTorch's experimental P2P lowering.
+    Sampling happens under no-grad, before the actual first forward, so it
+    cannot change the autograd graph of a training step.
+    With ``compile_loss``, calls with labels also compile the CE/Dice objective
+    and its spatial reductions. Calls without labels still return logits.
+    """
+    if not opaque_p2p and os.environ.get("TORCHDYNAMO_ENABLE_P2P_COMPILATION") != "1":
+        raise ValueError(
+            "spatial fullgraph compilation requires "
+            "TORCHDYNAMO_ENABLE_P2P_COMPILATION=1 before launching Python"
+        )
+    if outconv_native and outconv_opaque_weight:
+        raise ValueError("outconv_native and outconv_opaque_weight are exclusive")
+    if outconv_native:
+        _select_native_outconv(model)
+    if outconv_opaque_weight:
+        _select_opaque_outconv_weight_gradient(model)
+    _prime_triton_compile_rungs()
+
+    original_forward = model.forward
+    # Raw functional P2P operations must not be replayed by checkpointing:
+    # their asynchronous work registrations belong to the original forward.
+    model._checkpoint_preserve_communication = not opaque_p2p
+    convolutions = [m for m in model.modules() if isinstance(m, FastConv3d)]
+    outconv = model.up_list[-1].conv
+    compiled_forward = None
+    compiled_train_forward = None
+    compile_kwargs = {"fullgraph": True, "dynamic": False, "recompile_limit": 64}
+    compile_kwargs["backend"] = _compile_backend(
+        backend, device_type=next(model.parameters()).device.type
+    )
+
+    def prepare_route(input):
+        plans = {}
+
+        # DistConv's eager convolution caches halos by replacing the input
+        # wrapper's inner tensor with a narrow view of a larger halo buffer.
+        # Warm a separate wrapper so the real first compiled input keeps the
+        # same strides as every later batch.
+        warm_local = input._tensor.detach().clone(memory_format=torch.preserve_format)
+        warm_input = DCTensor.from_shard(warm_local, parallel_strategy)
+        warm_input._is_periodic = input._is_periodic
+        warm_input._periodic_shard_padding = input._periodic_shard_padding
+
+        def capture_plan(module, args):
+            dc_input = args[0]
+            if not isinstance(dc_input, DCTensor):
+                raise TypeError("spatial route requires DCTensor convolution inputs")
+            plan = _halo_plan(
+                dc_input,
+                parallel_strategy,
+                dc_input._tensor,
+                module.weight,
+                module.stride,
+                module.padding,
+                module.dilation,
+            )
+            plans[module] = plan
+
+        hooks = [m.register_forward_pre_hook(capture_plan) for m in convolutions]
+        try:
+            with torch.no_grad():
+                original_forward(warm_input)
+        finally:
+            for hook in hooks:
+                hook.remove()
+
+        invalid = [m for m in convolutions if m not in plans or plans[m] is None]
+        valid = torch.tensor(not invalid, device=input.device, dtype=torch.int32)
+        dist.all_reduce(valid, op=dist.ReduceOp.MIN)
+        if not valid.item():
+            raise ValueError(
+                "spatial fullgraph compilation needs a supported halo plan "
+                f"at every convolution on every rank; invalid locally: {invalid}"
+            )
+        for module in convolutions:
+            if module is outconv and outconv_native:
+                continue
+            module._compiled_spatial_plan = plans[module]
+            module._compiled_spatial_kernel = bool(module._triton_ok)
+            module._compiled_spatial_opaque_p2p = opaque_p2p
+
+    def forward_with_dctensor_boundary(input, labels=None, class_weights=None):
+        nonlocal compiled_forward, compiled_train_forward
+        if not isinstance(input, DCTensor):
+            raise TypeError("spatial compiled U-Net requires a DCTensor input")
+        if labels is not None and (not compile_loss or class_weights is None):
+            raise ValueError("compiled training loss and class weights required")
+        if compiled_forward is None:
+            prepare_route(input)
+            compiled_forward = torch.compile(original_forward, **compile_kwargs)
+            if compile_loss:
+                compiled_train_forward = _compile_training_forward(
+                    original_forward,
+                    model,
+                    parallel_strategy,
+                    amp_enabled,
+                    compile_kwargs,
+                    fullgraph=True,
+                )
+        local = distconv_ops._ToTensor.apply(input)
+        if labels is not None:
+            local_labels = (
+                distconv_ops._ToTensor.apply(labels)
+                if isinstance(labels, DCTensor)
+                else labels
+            )
+            return compiled_train_forward(local, local_labels.squeeze(1), class_weights)
+        output = compiled_forward(local)
+        return DCTensor.from_shard(output, input._parallel_strategy)
+
+    model.forward = forward_with_dctensor_boundary
+
+
+def _use_native_spatial_compilation(config):
+    """Choose native DistConv halos without discarding experimental options."""
+    native = (
+        config.execution_mode == "native-compiled" or conv3d._triton_override is False
+    )
+    if native:
+        if not config.torch_compile_spatial_opaque_p2p:
+            raise ValueError(
+                "native spatial compilation uses DistConv's opaque halo exchange; "
+                "raw P2P is unsupported. Set torch_compile_spatial_opaque_p2p: 1 "
+                "or use execution_mode: native-compiled."
+            )
+        if (
+            config.torch_compile_outconv_native
+            or config.torch_compile_outconv_opaque_weight
+        ):
+            raise ValueError(
+                "OutConv overrides are unsupported by native spatial compilation; "
+                "disable them or use the experimental Triton spatial route."
+            )
+    return native
+
+
 def export_profiler_trace(prof, config, log, rank, world_size, ranks_per_node):
     """Write this rank's chrome trace, reporting failures instead of raising.
 
@@ -580,27 +785,63 @@ def main(kwargs_dict: dict = {}):
             "the backward pass instead of storing them"
         )
         model.use_checkpointing()
+    set_dctensor_trace_enabled(
+        config.torch_compile
+        and config.torch_compile_fullgraph
+        and not config.torch_compile_unsharded
+        and not config.torch_compile_spatial
+    )
     if config.torch_compile:
         # Compiling the bound method keeps the model's state_dict keys intact,
         # so checkpoints remain compatible with uncompiled runs.
         if config.torch_compile_spatial:
-            log.info(
-                "torch_compile_spatial TRUE -- compiling the complete U-Net "
-                "on local spatial shards with native convolutions and "
-                "DistConv halo exchanges"
-            )
-            compile_spatial_forward(
-                model,
-                ps,
-                compile_loss=config.torch_compile_loss,
-                amp_enabled=config.torch_amp,
-            )
+            if _use_native_spatial_compilation(config):
+                log.info(
+                    "torch_compile_spatial TRUE -- compiling the complete U-Net "
+                    "on local spatial shards with native convolutions and "
+                    "DistConv halo exchanges"
+                )
+                compile_spatial_forward(
+                    model,
+                    ps,
+                    compile_loss=config.torch_compile_loss,
+                    amp_enabled=config.torch_amp,
+                )
+            else:
+                p2p_route = (
+                    "eager P2P halo exchanges"
+                    if config.torch_compile_spatial_opaque_p2p
+                    else "compiled P2P halo exchanges"
+                )
+                log.info(
+                    "torch_compile_spatial TRUE -- compiling the complete U-Net "
+                    f"on local spatial shards with {p2p_route}"
+                )
+                compile_triton_spatial_forward(
+                    model,
+                    ps,
+                    outconv_native=config.torch_compile_outconv_native,
+                    outconv_opaque_weight=config.torch_compile_outconv_opaque_weight,
+                    opaque_p2p=config.torch_compile_spatial_opaque_p2p,
+                    compile_loss=config.torch_compile_loss,
+                    amp_enabled=config.torch_amp,
+                )
         elif config.torch_compile_unsharded:
             if config.torch_compile_fullgraph:
                 log.info(
                     "torch_compile_fullgraph TRUE -- compiling the complete "
                     "U-Net forward on local tensors"
                 )
+                if config.torch_compile_outconv_native:
+                    log.info(
+                        "torch_compile_outconv_native TRUE -- using native "
+                        "Conv3d for the output convolution"
+                    )
+                if config.torch_compile_outconv_opaque_weight:
+                    log.info(
+                        "torch_compile_outconv_opaque_weight TRUE -- keeping "
+                        "OutConv on Triton with an opaque weight gradient"
+                    )
                 if config.torch_compile_loss:
                     log.info(
                         "torch_compile_loss TRUE -- compiling the local U-Net "
@@ -614,15 +855,24 @@ def main(kwargs_dict: dict = {}):
             compile_unsharded_forward(
                 model,
                 fullgraph=config.torch_compile_fullgraph,
+                outconv_native=config.torch_compile_outconv_native,
+                outconv_opaque_weight=config.torch_compile_outconv_opaque_weight,
                 compile_loss=config.torch_compile_loss,
                 parallel_strategy=ps if config.torch_compile_loss else None,
                 amp_enabled=config.torch_amp,
             )
         else:
-            raise ValueError(
-                "torch_compile requires torch_compile_unsharded: 1 or "
-                "torch_compile_spatial: 1; direct DCTensor compilation is unsupported"
-            )
+            compile_kwargs = {"dynamic": False, "recompile_limit": 64}
+            if config.torch_compile_fullgraph:
+                _prime_triton_compile_rungs()
+                compile_kwargs["fullgraph"] = True
+                log.info(
+                    "torch_compile_fullgraph TRUE -- tracing U-Net forward "
+                    "with DCTensor inputs"
+                )
+            else:
+                log.info("torch_compile TRUE -- compiling U-Net forward")
+            model.forward = torch.compile(model.forward, **compile_kwargs)
     # Wrap with DistConvDDP that corrects gradient scaling for dc submesh
     model = wrap_model_ddp(model, device, ps)
     # Store ps for use in the training loop

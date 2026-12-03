@@ -153,7 +153,10 @@ def test_execution_mode_selects_compilation_route(mode, shards):
     assert cfg.torch_compile_fullgraph is compiled
     assert cfg.torch_compile_unsharded is (compiled and not spatial)
     assert cfg.torch_compile_spatial is spatial
+    assert cfg.torch_compile_spatial_opaque_p2p is spatial
     assert cfg.torch_compile_loss is False
+    assert cfg.torch_compile_outconv_native is False
+    assert cfg.torch_compile_outconv_opaque_weight is False
 
 
 @pytest.mark.parametrize(
@@ -203,6 +206,7 @@ def test_saved_preset_recomputes_flags_after_mode_and_shard_changes(tmp_path):
     override.write_text(yaml.safe_dump({"dc_num_shards": [1, 2, 1]}))
     spatial = config_utils.Config(config_utils.load_config_files([saved, override]))
     assert spatial.torch_compile_spatial
+    assert spatial.torch_compile_spatial_opaque_p2p
     assert not spatial.torch_compile_unsharded
     eager = config_utils.Config({**vars(spatial), "execution_mode": "triton-eager"})
     assert not any(getattr(eager, name) for name in config_utils.COMPILE_FLAGS)
@@ -215,12 +219,7 @@ def test_torch_compile_config_option():
     base = yaml.safe_load((CONFIG_DIR / "benchmark_default.yml").read_text())
     base["execution_mode"] = "custom"
     assert config_utils.Config({**base, "torch_compile": 0}).torch_compile is False
-    assert (
-        config_utils.Config(
-            {**base, "torch_compile": 1, "torch_compile_unsharded": 1}
-        ).torch_compile
-        is True
-    )
+    assert config_utils.Config({**base, "torch_compile": 1}).torch_compile is True
     with pytest.raises(ValueError, match="torch_compile"):
         config_utils.Config({**base, "torch_compile": "yes"})
     assert "torch_compile:" in (CONFIG_DIR / "benchmark_default.yml").read_text()
@@ -245,8 +244,20 @@ def test_torch_compile_spatial_requires_fullgraph_and_spatial_shards():
         "torch_compile_fullgraph": 1,
         "torch_compile_spatial": 1,
         "dc_num_shards": [2, 1, 1],
+        "torch_compile_outconv_opaque_weight": 1,
     }
     assert config_utils.Config(enabled).torch_compile_spatial is True
+    assert config_utils.Config(enabled).torch_compile_spatial_opaque_p2p is False
+    assert (
+        config_utils.Config(
+            {**enabled, "torch_compile_spatial_opaque_p2p": 1}
+        ).torch_compile_spatial_opaque_p2p
+        is True
+    )
+    with pytest.raises(ValueError, match="torch_compile_spatial_opaque_p2p"):
+        config_utils.Config({**CUSTOM_BASE, "torch_compile_spatial_opaque_p2p": 1})
+    with pytest.raises(ValueError, match="torch_compile_spatial_opaque_p2p"):
+        config_utils.Config({**enabled, "torch_compile_spatial_opaque_p2p": "yes"})
     for missing in ("torch_compile", "torch_compile_fullgraph"):
         with pytest.raises(ValueError, match="torch_compile"):
             config_utils.Config({**enabled, missing: 0})
@@ -254,22 +265,23 @@ def test_torch_compile_spatial_requires_fullgraph_and_spatial_shards():
         config_utils.Config({**enabled, "dc_num_shards": [1, 1, 1]})
     with pytest.raises(ValueError, match="exclusive"):
         config_utils.Config({**enabled, "torch_compile_unsharded": 1})
-    checkpointed = config_utils.Config(
-        {**enabled, "activation_checkpointing": 1, "torch_compile_loss": 1}
-    )
-    assert checkpointed.activation_checkpointing and checkpointed.torch_compile_loss
+    for opaque in (False, True):
+        checkpointed = config_utils.Config(
+            {
+                **enabled,
+                "activation_checkpointing": 1,
+                "torch_compile_spatial_opaque_p2p": opaque,
+                "torch_compile_loss": 1,
+            }
+        )
+        assert checkpointed.activation_checkpointing and checkpointed.torch_compile_loss
     with pytest.raises(ValueError, match="torch_compile_spatial"):
         config_utils.Config({**enabled, "torch_compile_spatial": "yes"})
 
 
 def test_torch_compile_fullgraph_requires_compile():
     assert config_utils.Config(dict(CUSTOM_BASE)).torch_compile_fullgraph is False
-    enabled = {
-        **CUSTOM_BASE,
-        "torch_compile": 1,
-        "torch_compile_fullgraph": 1,
-        "torch_compile_unsharded": 1,
-    }
+    enabled = {**CUSTOM_BASE, "torch_compile": 1, "torch_compile_fullgraph": 1}
     assert config_utils.Config(enabled).torch_compile_fullgraph is True
     with pytest.raises(ValueError, match="torch_compile_fullgraph"):
         config_utils.Config({**CUSTOM_BASE, "torch_compile_fullgraph": 1})
@@ -277,16 +289,43 @@ def test_torch_compile_fullgraph_requires_compile():
         config_utils.Config({**CUSTOM_BASE, "torch_compile_fullgraph": "yes"})
 
 
-@pytest.mark.parametrize("fullgraph", [False, True])
-def test_torch_compile_requires_a_local_route(fullgraph):
-    with pytest.raises(ValueError, match="requires a local compilation route"):
-        config_utils.Config(
-            {
-                **CUSTOM_BASE,
-                "torch_compile": 1,
-                "torch_compile_fullgraph": fullgraph,
-            }
-        )
+def test_torch_compile_outconv_native_requires_unsharded_fullgraph():
+    assert config_utils.Config(dict(CUSTOM_BASE)).torch_compile_outconv_native is False
+    enabled = {
+        **CUSTOM_BASE,
+        "torch_compile": 1,
+        "torch_compile_unsharded": 1,
+        "torch_compile_fullgraph": 1,
+        "torch_compile_outconv_native": 1,
+    }
+    assert config_utils.Config(enabled).torch_compile_outconv_native is True
+    for missing in ("torch_compile_unsharded", "torch_compile_fullgraph"):
+        with pytest.raises(ValueError, match="torch_compile_outconv_native"):
+            config_utils.Config({**enabled, missing: 0})
+    with pytest.raises(ValueError, match="torch_compile_outconv_native"):
+        config_utils.Config({**enabled, "torch_compile_outconv_native": "yes"})
+
+
+def test_torch_compile_outconv_opaque_weight_requires_unsharded_fullgraph():
+    assert (
+        config_utils.Config(dict(CUSTOM_BASE)).torch_compile_outconv_opaque_weight
+        is False
+    )
+    enabled = {
+        **CUSTOM_BASE,
+        "torch_compile": 1,
+        "torch_compile_unsharded": 1,
+        "torch_compile_fullgraph": 1,
+        "torch_compile_outconv_opaque_weight": 1,
+    }
+    assert config_utils.Config(enabled).torch_compile_outconv_opaque_weight is True
+    for missing in ("torch_compile_unsharded", "torch_compile_fullgraph"):
+        with pytest.raises(ValueError, match="torch_compile_outconv_opaque_weight"):
+            config_utils.Config({**enabled, missing: 0})
+    with pytest.raises(ValueError, match="torch_compile_outconv_opaque_weight"):
+        config_utils.Config({**enabled, "torch_compile_outconv_opaque_weight": "yes"})
+    with pytest.raises(ValueError, match="exclusive"):
+        config_utils.Config({**enabled, "torch_compile_outconv_native": 1})
 
 
 def test_torch_compile_loss_requires_local_route():

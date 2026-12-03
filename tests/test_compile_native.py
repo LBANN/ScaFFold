@@ -113,7 +113,8 @@ def native_compile(monkeypatch, compile_device):
     def unexpected_kernel(*args, **kwargs):
         pytest.fail("Native U-Net compilation entered a custom or regional kernel")
 
-    # Fail if execution enters a custom or regional kernel route.
+    # The production adapter primes lazy imports even for native compilation.
+    # Allow that setup, but fail if execution enters a custom/regional route.
     monkeypatch.setattr(conv3d.FastConv3d, "_triton_forward", unexpected_kernel)
     monkeypatch.setattr(
         conv3d.FastConvTranspose3d, "_triton_forward", unexpected_kernel

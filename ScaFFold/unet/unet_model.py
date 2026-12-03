@@ -16,12 +16,32 @@
 
 import torch
 import torch.nn as nn
+from torch.utils.checkpoint import (
+    CheckpointPolicy,
+    create_selective_checkpoint_contexts,
+)
 
 from ScaFFold.utils.perf_measure import annotate
 
 from .unet_parts import DoubleConv, Down, OutConv, Up
 
 _unet_annotate = annotate(fmt="UNet.{}")
+
+
+def _checkpoint_communication_policy(ctx, op, *args, **kwargs):
+    # Keep the completed communication results together with their waits.
+    # Reposting raw asynchronous P2P during recomputation can leave work pending
+    # and give subsequent convolutions incomplete receive buffers.
+    if op in (
+        torch.ops._c10d_functional.batch_p2p_ops.default,
+        torch.ops._c10d_functional.wait_tensor.default,
+    ):
+        return CheckpointPolicy.MUST_SAVE
+    return CheckpointPolicy.PREFER_RECOMPUTE
+
+
+def _checkpoint_communication_contexts():
+    return create_selective_checkpoint_contexts(_checkpoint_communication_policy)
 
 
 class UNet(nn.Module):
@@ -62,6 +82,7 @@ class UNet(nn.Module):
         self.layers = layers
         self.group_norm_groups = group_norm_groups
         self.checkpointing = False
+        self._checkpoint_preserve_communication = False
         factor = 2 if trilinear else 1
 
         self.down_list = nn.ModuleList([])
@@ -132,6 +153,13 @@ class UNet(nn.Module):
         # without changing results. Gradients only flow through the recomputed
         # graph when at least one input requires grad (use_reentrant=False).
         if self.checkpointing:
+            if self._checkpoint_preserve_communication:
+                return torch.utils.checkpoint.checkpoint(
+                    block,
+                    *inputs,
+                    use_reentrant=False,
+                    context_fn=_checkpoint_communication_contexts,
+                )
             return torch.utils.checkpoint.checkpoint(
                 block, *inputs, use_reentrant=False
             )

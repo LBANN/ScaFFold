@@ -680,7 +680,7 @@ class FastGroupNorm(nn.GroupNorm):
 
     ``activation="relu"`` makes this module's forward always apply a ReLU --
     fused into the Triton kernel's store where that path is taken, and as an
-    explicit in-place ``F.relu`` on the compiled and eager paths.  Which kernel
+    explicit ``F.relu`` on the compiled and eager paths.  Which kernel
     runs therefore changes the number of memory passes, never the function the
     model computes.
 
@@ -777,9 +777,9 @@ class FastGroupNorm(nn.GroupNorm):
     def _activate(self, out):
         """Apply the activation on the two paths that cannot fuse it.
 
-        In place: ``out`` is a freshly allocated GroupNorm output with no other
-        consumer, and GroupNorm's backward reads its *input*, never its output,
-        so overwriting it is safe for autograd as well as for memory.
+        Eager execution can overwrite the freshly allocated GroupNorm output:
+        its backward reads the input, never the output. Compiled execution uses
+        a separate output so selective checkpointing can cache normalization.
 
         Validated here rather than only in ``__init__``: ``activation`` is a
         plain attribute and can be assigned after construction, and the Triton
@@ -792,7 +792,9 @@ class FastGroupNorm(nn.GroupNorm):
         if activation is None:
             return out
         if activation == "relu":
-            return F.relu(out, inplace=True)
+            # Selective activation checkpointing caches operator outputs;
+            # compiled regions must not mutate a cached normalization result.
+            return F.relu(out, inplace=not torch.compiler.is_compiling())
         raise ValueError(
             f"activation must be one of {SUPPORTED_ACTIVATIONS}, got "
             f"{activation!r}; this rung cannot apply it"

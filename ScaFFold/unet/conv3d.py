@@ -707,6 +707,14 @@ def _policy_declines(x_shape, w_shape, stride, padding, dilation):
 # ---------------------------------------------------------------------------
 
 
+def _packed_wire(shape, dtype, device, zero=False):
+    """Allocate the plain-contiguous NDHWC buffer used for one halo message."""
+    n, c = int(shape[0]), int(shape[1])
+    spatial = tuple(int(v) for v in shape[2:])
+    allocate = torch.zeros if zero else torch.empty
+    return allocate((n, *spatial, c), dtype=dtype, device=device)
+
+
 def _packed_slab(shape, dtype, device, zero=False):
     """A plain-contiguous NDHWC allocation, returned as ``(base, NCDHW view)``.
 
@@ -724,10 +732,7 @@ def _packed_slab(shape, dtype, device, zero=False):
     strides -- so copying a shard's boundary slab into it is a straight copy and
     not a transpose.
     """
-    n, c = int(shape[0]), int(shape[1])
-    spatial = tuple(int(v) for v in shape[2:])
-    allocate = torch.zeros if zero else torch.empty
-    base = allocate((n, *spatial, c), dtype=dtype, device=device)
+    base = _packed_wire(shape, dtype, device, zero=zero)
     return base, base.permute(0, 4, 1, 2, 3)
 
 
@@ -745,7 +750,70 @@ def _neighbour_ranks(strategy, dim_index):
     return strategy.shard_to_rank(minus), strategy.shard_to_rank(plus)
 
 
-def _exchange_forward(x, strategy, dim_index, dim, halo):
+def _traceable_halo_wires(x, dim, halo, minus_rank, plus_rank):
+    """Exchange boundary slabs, returning channels-last receive views.
+
+    ``-1`` marks a missing neighbour. Keep receive views after the waits:
+    Inductor's experimental P2P lowering can otherwise read stale data.
+    """
+    slab_shape = list(x.shape)
+    slab_shape[dim] = halo
+    recv_minus = (
+        _packed_wire(slab_shape, x.dtype, x.device) if minus_rank >= 0 else None
+    )
+    recv_plus = _packed_wire(slab_shape, x.dtype, x.device) if plus_rank >= 0 else None
+
+    ops = []
+    if minus_rank >= 0:
+        send_minus, view = _packed_slab(slab_shape, x.dtype, x.device)
+        view.copy_(x.narrow(dim, 0, halo))
+        ops += [
+            dist.P2POp(dist.irecv, recv_minus, minus_rank),
+            dist.P2POp(dist.isend, send_minus, minus_rank),
+        ]
+    if plus_rank >= 0:
+        send_plus, view = _packed_slab(slab_shape, x.dtype, x.device)
+        view.copy_(x.narrow(dim, x.size(dim) - halo, halo))
+        ops += [
+            dist.P2POp(dist.isend, send_plus, plus_rank),
+            dist.P2POp(dist.irecv, recv_plus, plus_rank),
+        ]
+    if ops:
+        for request in dist.batch_isend_irecv(ops):
+            request.wait()
+
+    recv_minus_view = (
+        recv_minus.permute(0, 4, 1, 2, 3)
+        if recv_minus is not None
+        else _packed_slab(slab_shape, x.dtype, x.device, zero=True)[1]
+    )
+    recv_plus_view = (
+        recv_plus.permute(0, 4, 1, 2, 3)
+        if recv_plus is not None
+        else _packed_slab(slab_shape, x.dtype, x.device, zero=True)[1]
+    )
+    return recv_minus_view, recv_plus_view
+
+
+@torch.library.custom_op("scaffold_conv3d::halo_wires", mutates_args=())
+def _opaque_halo_wires(
+    x: torch.Tensor, dim: int, halo: int, minus_rank: int, plus_rank: int
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Run the P2P exchange eagerly inside a compiled U-Net graph."""
+    return _traceable_halo_wires(x, dim, halo, minus_rank, plus_rank)
+
+
+@_opaque_halo_wires.register_fake
+def _(x, dim, halo, minus_rank, plus_rank):
+    slab_shape = list(x.shape)
+    slab_shape[dim] = halo
+    return (
+        _packed_slab(slab_shape, x.dtype, x.device)[1],
+        _packed_slab(slab_shape, x.dtype, x.device)[1],
+    )
+
+
+def _exchange_forward(x, strategy, dim_index, dim, halo, opaque_p2p=False):
     """``distconv.forward_halo_exchange`` for one dim, on plain-contiguous wires.
 
     Same sends, receives, posting order and result: the local shard with each
@@ -758,31 +826,14 @@ def _exchange_forward(x, strategy, dim_index, dim, halo):
     shard_ind = strategy.shard_ind[dim_index]
     num_shards = strategy.num_shards[dim_index]
     minus_rank, plus_rank = _neighbour_ranks(strategy, dim_index)
-
-    slab_shape = list(x.shape)
-    slab_shape[dim] = halo
-    recv_minus, recv_minus_view = _packed_slab(slab_shape, x.dtype, x.device, zero=True)
-    recv_plus, recv_plus_view = _packed_slab(slab_shape, x.dtype, x.device, zero=True)
-
-    ops = []
-    if shard_ind > 0:
-        send_minus, view = _packed_slab(slab_shape, x.dtype, x.device)
-        view.copy_(x.narrow(dim, 0, halo))
-        ops += [
-            dist.P2POp(dist.irecv, recv_minus, minus_rank),
-            dist.P2POp(dist.isend, send_minus, minus_rank),
-        ]
-    if shard_ind < num_shards - 1:
-        send_plus, view = _packed_slab(slab_shape, x.dtype, x.device)
-        view.copy_(x.narrow(dim, x.size(dim) - halo, halo))
-        ops += [
-            dist.P2POp(dist.isend, send_plus, plus_rank),
-            dist.P2POp(dist.irecv, recv_plus, plus_rank),
-        ]
-    if ops:
-        for request in dist.batch_isend_irecv(ops):
-            request.wait()
-
+    wires = _opaque_halo_wires if opaque_p2p else _traceable_halo_wires
+    recv_minus_view, recv_plus_view = wires(
+        x,
+        dim,
+        halo,
+        minus_rank if shard_ind > 0 else -1,
+        plus_rank if shard_ind < num_shards - 1 else -1,
+    )
     halo_shape = list(x.shape)
     halo_shape[dim] = x.size(dim) + 2 * halo
     _, out = _packed_slab(halo_shape, x.dtype, x.device)
@@ -792,7 +843,7 @@ def _exchange_forward(x, strategy, dim_index, dim, halo):
     return out
 
 
-def _exchange_backward(grad, strategy, dim_index, dim, halo):
+def _exchange_backward(grad, strategy, dim_index, dim, halo, opaque_p2p=False):
     """``distconv.backward_halo_exchange`` for one dim, on plain-contiguous wires.
 
     The transpose of :func:`_exchange_forward`: the gradient of a value this
@@ -806,35 +857,14 @@ def _exchange_backward(grad, strategy, dim_index, dim, halo):
     shard_ind = strategy.shard_ind[dim_index]
     num_shards = strategy.num_shards[dim_index]
     minus_rank, plus_rank = _neighbour_ranks(strategy, dim_index)
-
-    slab_shape = list(grad.shape)
-    slab_shape[dim] = halo
-    recv_minus, recv_minus_view = _packed_slab(
-        slab_shape, grad.dtype, grad.device, zero=True
+    wires = _opaque_halo_wires if opaque_p2p else _traceable_halo_wires
+    recv_minus_view, recv_plus_view = wires(
+        grad,
+        dim,
+        halo,
+        minus_rank if shard_ind > 0 else -1,
+        plus_rank if shard_ind < num_shards - 1 else -1,
     )
-    recv_plus, recv_plus_view = _packed_slab(
-        slab_shape, grad.dtype, grad.device, zero=True
-    )
-
-    ops = []
-    if shard_ind > 0:
-        send_minus, view = _packed_slab(slab_shape, grad.dtype, grad.device)
-        view.copy_(grad.narrow(dim, 0, halo))
-        ops += [
-            dist.P2POp(dist.irecv, recv_minus, minus_rank),
-            dist.P2POp(dist.isend, send_minus, minus_rank),
-        ]
-    if shard_ind < num_shards - 1:
-        send_plus, view = _packed_slab(slab_shape, grad.dtype, grad.device)
-        view.copy_(grad.narrow(dim, grad.size(dim) - halo, halo))
-        ops += [
-            dist.P2POp(dist.isend, send_plus, plus_rank),
-            dist.P2POp(dist.irecv, recv_plus, plus_rank),
-        ]
-    if ops:
-        for request in dist.batch_isend_irecv(ops):
-            request.wait()
-
     inner = grad.narrow(dim, halo, grad.size(dim) - 2 * halo)
     inner.narrow(dim, 0, halo).add_(recv_minus_view)
     inner.narrow(dim, inner.size(dim) - halo, halo).add_(recv_plus_view)
@@ -858,10 +888,11 @@ class _Halo3d(torch.autograd.Function):
     """
 
     @staticmethod
-    def forward(ctx, x, plan):
+    def forward(ctx, x, plan, opaque_p2p=False):
         ctx.plan = plan
+        ctx.opaque_p2p = opaque_p2p
         for dim_index, dim, halo in plan.exchanges:
-            x = _exchange_forward(x, plan.strategy, dim_index, dim, halo)
+            x = _exchange_forward(x, plan.strategy, dim_index, dim, halo, opaque_p2p)
         return x
 
     @staticmethod
@@ -870,8 +901,10 @@ class _Halo3d(torch.autograd.Function):
         # Same order as the forward, which is also the order distconv_backward
         # uses -- it iterates shard_dim forwards in both directions.
         for dim_index, dim, halo in ctx.plan.exchanges:
-            grad = _exchange_backward(grad, ctx.plan.strategy, dim_index, dim, halo)
-        return grad, None
+            grad = _exchange_backward(
+                grad, ctx.plan.strategy, dim_index, dim, halo, ctx.opaque_p2p
+            )
+        return grad, None, None
 
 
 # ---------------------------------------------------------------------------
@@ -1118,17 +1151,38 @@ def _aten_backward(
     )
 
 
+@torch.library.custom_op(
+    "scaffold_conv3d::backward_weight", mutates_args=(), device_types="cuda"
+)
+def _opaque_backward_weight(
+    x: torch.Tensor, weight: torch.Tensor, grad_output: torch.Tensor
+) -> torch.Tensor:
+    """Run OutConv's Triton weight gradient without tracing its launch.
+
+    PyTorch 2.12's Inductor scheduler raises ``KeyError: 'op9'`` when it traces
+    this kernel launch inside the OutConv backward graph. The same launch works
+    as an opaque dispatcher op, leaving the surrounding graph intact.
+    """
+    return _get_triton_module().conv3d_backward_weight(
+        x, weight.shape, grad_output, (1, 1, 1), (0, 0, 0), (1, 1, 1), 1
+    )
+
+
+@_opaque_backward_weight.register_fake
+def _(x, weight, grad_output):
+    # Match grad_weight_empty: the kernel writes bf16 channels-last weights.
+    return torch.empty_like(weight, dtype=x.dtype, memory_format=torch.channels_last_3d)
+
+
 class _TritonConv3dFn(torch.autograd.Function):
     """The Triton rung's autograd node.
 
-    A plain ``torch.autograd.Function`` rather than ``torch.library.custom_op``
-    + ``register_autograd``, which is the shape ``triton_group_norm`` uses.
-    That module pays the custom op's dispatcher and autograd-node overhead so
-    its op composes with ``torch.compile`` and with ``DCTensor``'s
-    ``__torch_dispatch__``.  Neither reason applies here: nothing in ScaFFold
-    compiles the convolutions, and ``DCTensor`` dispatch is precisely what this
-    rung bypasses -- a real dispatcher op would be intercepted by DistConv's
-    generic unwrap, which has no halo.
+    Most convolutions use this plain ``torch.autograd.Function`` without a
+    custom-op dispatcher boundary. The fullgraph OutConv route uses the same
+    forward and backward but wraps only its weight-gradient kernel in
+    :func:`_opaque_backward_weight`, since Inductor cannot schedule that
+    kernel's traced launch on PyTorch 2.12. ``DCTensor`` is still unwrapped
+    before this node; the dispatcher op never receives a sharded tensor.
 
     Operands arrive already cast (see :func:`_cast_operand`), so this node is
     dtype-transparent and its gradients flow back to the fp32 parameters through
@@ -1190,13 +1244,14 @@ class _TritonConv3dFn(torch.autograd.Function):
                 if needs_x
                 else None
             )
-            grad_w = (
-                conv.conv3d_backward_weight(
+            if not needs_w:
+                grad_w = None
+            elif getattr(ctx, "opaque_weight_gradient", False):
+                grad_w = _opaque_backward_weight(x, weight, grad_output)
+            else:
+                grad_w = conv.conv3d_backward_weight(
                     x, weight.shape, grad_output, stride, padding, dilation, 1
                 )
-                if needs_w
-                else None
-            )
         except _triton_kernel_failures() as e:
             # A backward-direction failure *can* be answered by MIOpen: the
             # argument that forbids it in the forward is about the saved set,
@@ -1230,6 +1285,15 @@ class _TritonConv3dFn(torch.autograd.Function):
         # only biased ordinary convolution.
         grad_b = grad_output.sum(dim=(0, 2, 3, 4)) if (has_bias and needs_b) else None
         return grad_x, grad_w, grad_b, None, None, None
+
+
+class _TritonConv3dOpaqueWeightFn(_TritonConv3dFn):
+    """Select the opaque weight-gradient path for one convolution module."""
+
+    @staticmethod
+    def forward(ctx, x, weight, bias, stride, padding, dilation):
+        ctx.opaque_weight_gradient = True
+        return _TritonConv3dFn.forward(ctx, x, weight, bias, stride, padding, dilation)
 
 
 class FastConv3d(nn.Conv3d):
@@ -1280,6 +1344,16 @@ class FastConv3d(nn.Conv3d):
     #: How this ladder is named in the startup kernel-selection line; see
     #: :func:`ScaFFold.unet._rungs.kernel_selection`.
     _rung_label = "Convolution"
+
+    #: Only the fullgraph OutConv route opts into the opaque weight gradient.
+    _compile_opaque_weight_gradient = False
+
+    #: Set after the production spatial route has sampled a DCTensor call.
+    #: The compiled model receives local tensors, so it must replay that call's
+    #: halo exchange without trying to reconstruct DCTensor inside Dynamo.
+    _compiled_spatial_plan = None
+    _compiled_spatial_kernel = False
+    _compiled_spatial_opaque_p2p = False
 
     def _agreed_to_exchange(self, local, dc_input, plan):
         """Whether every rank exchanges this call through :class:`_Halo3d`.
@@ -1338,11 +1412,16 @@ class FastConv3d(nn.Conv3d):
         padding = self.padding
         exchanged = plan is not None and bool(plan.exchanges)
         if exchanged:
-            x = _Halo3d.apply(x, plan)
+            x = _Halo3d.apply(x, plan, self._compiled_spatial_opaque_p2p)
             padding = plan.padding
         if kernel:
             try:
-                return _TritonConv3dFn.apply(
+                function = (
+                    _TritonConv3dOpaqueWeightFn
+                    if self._compile_opaque_weight_gradient
+                    else _TritonConv3dFn
+                )
+                return function.apply(
                     x, weight, bias, self.stride, padding, self.dilation
                 )
             except _triton_kernel_failures() as e:
@@ -1378,6 +1457,12 @@ class FastConv3d(nn.Conv3d):
         return super().forward(input)
 
     def forward(self, input):
+        if self._compiled_spatial_plan is not None:
+            return self._triton_forward(
+                input,
+                self._compiled_spatial_plan,
+                kernel=self._compiled_spatial_kernel,
+            )
         distconv = _dctensor_ops(input)
         # The eligibility checks look at the local shard for a DCTensor (the
         # peek is a plain attribute read, no autograd involvement) and at the

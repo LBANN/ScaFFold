@@ -50,6 +50,17 @@ import torch
 
 logger = logging.getLogger(__name__)
 
+# The benchmark can opt into tracing DistConv's conversion pair to diagnose
+# full-graph coverage. Keep the ordinary path on its proven graph boundary:
+# Dynamo currently fails inside DCTensor construction even with fullgraph=False.
+_TRACE_DCTENSOR_CONVERSION = False
+
+
+def set_dctensor_trace_enabled(enabled):
+    """Expose DistConv conversion to Dynamo for an explicit compile experiment."""
+    global _TRACE_DCTENSOR_CONVERSION
+    _TRACE_DCTENSOR_CONVERSION = bool(enabled)
+
 
 def _env_override(name):
     """Read boolean env var ``name``; ``None`` when unset or unparsable."""
@@ -364,6 +375,10 @@ def _run_local(input, distconv, kernel):
     directly because it runs *below* autograd, while this runs above it and a
     bare read would sever the graph back to the producing convolution.
 
+    The plain-tensor path stays visible to Dynamo. An explicit experiment can
+    expose DCTensor conversion too; the normal path keeps its graph boundary
+    because PyTorch 2.12 fails inside the wrapper's autograd strategy object.
+
     This does *not* consult the parallel strategy.  Whether running the kernel
     on the local shard alone is the same computation DistConv's dispatch would
     have performed is the caller's question, and the answer differs by operator
@@ -372,6 +387,19 @@ def _run_local(input, distconv, kernel):
     """
     if distconv is None:
         return kernel(input)
+    if _TRACE_DCTENSOR_CONVERSION:
+        return _run_local_dctensor(input, distconv, kernel)
+    return _run_local_dctensor_eager(input, distconv, kernel)
+
+
+@torch.compiler.disable
+def _run_local_dctensor_eager(input, distconv, kernel):
+    """Keep the known-good DCTensor conversion outside ordinary Dynamo graphs."""
+    return _run_local_dctensor(input, distconv, kernel)
+
+
+def _run_local_dctensor(input, distconv, kernel):
+    """Preserve autograd through DCTensor conversion on either path."""
     local = distconv._ToTensor.apply(input)
     return distconv.DCTensor.from_shard(kernel(local), input._parallel_strategy)
 

@@ -28,8 +28,11 @@ EXECUTION_MODES = (
 COMPILE_FLAGS = (
     "torch_compile",
     "torch_compile_fullgraph",
+    "torch_compile_outconv_native",
+    "torch_compile_outconv_opaque_weight",
     "torch_compile_unsharded",
     "torch_compile_spatial",
+    "torch_compile_spatial_opaque_p2p",
     "torch_compile_loss",
 )
 
@@ -142,8 +145,11 @@ class Config:
             "execution_mode",
             "torch_compile",
             "torch_compile_fullgraph",
+            "torch_compile_outconv_native",
+            "torch_compile_outconv_opaque_weight",
             "torch_compile_unsharded",
             "torch_compile_spatial",
+            "torch_compile_spatial_opaque_p2p",
             "torch_compile_loss",
             "loss_freq",
             "checkpoint_dir",
@@ -214,8 +220,11 @@ class Config:
             "execution_mode",
             "torch_compile",
             "torch_compile_fullgraph",
+            "torch_compile_outconv_native",
+            "torch_compile_outconv_opaque_weight",
             "torch_compile_unsharded",
             "torch_compile_spatial",
+            "torch_compile_spatial_opaque_p2p",
             "torch_compile_loss",
             "ce_weight_sample_fraction",
             "target_dice",
@@ -344,6 +353,10 @@ class Config:
         self._resolve_execution_mode()
         if self.torch_compile_fullgraph and not self.torch_compile:
             raise ValueError("torch_compile_fullgraph requires torch_compile: 1")
+        if self.torch_compile_spatial_opaque_p2p and not self.torch_compile_spatial:
+            raise ValueError(
+                "torch_compile_spatial_opaque_p2p requires torch_compile_spatial: 1"
+            )
         if self.torch_compile_spatial:
             if not self.torch_compile or not self.torch_compile_fullgraph:
                 raise ValueError(
@@ -366,12 +379,29 @@ class Config:
                 "torch_compile_loss requires torch_compile: 1 and "
                 "torch_compile_unsharded: 1 or torch_compile_spatial: 1"
             )
-        if self.torch_compile and not (
-            self.torch_compile_unsharded or self.torch_compile_spatial
+        if self.torch_compile_outconv_native and not (
+            self.torch_compile_fullgraph
+            and (self.torch_compile_unsharded or self.torch_compile_spatial)
         ):
             raise ValueError(
-                "torch_compile requires a local compilation route: "
-                "torch_compile_unsharded: 1 or torch_compile_spatial: 1"
+                "torch_compile_outconv_native requires "
+                "torch_compile_fullgraph: 1 and a local compilation route"
+            )
+        if self.torch_compile_outconv_opaque_weight and not (
+            self.torch_compile_fullgraph
+            and (self.torch_compile_unsharded or self.torch_compile_spatial)
+        ):
+            raise ValueError(
+                "torch_compile_outconv_opaque_weight requires "
+                "torch_compile_fullgraph: 1 and a local compilation route"
+            )
+        if (
+            self.torch_compile_outconv_native
+            and self.torch_compile_outconv_opaque_weight
+        ):
+            raise ValueError(
+                "torch_compile_outconv_native and "
+                "torch_compile_outconv_opaque_weight are exclusive"
             )
         if self.torch_compile_unsharded:
             if not self.torch_compile:
@@ -398,6 +428,9 @@ class Config:
             self.torch_compile_fullgraph = True
             self.torch_compile_spatial = any(n > 1 for n in self.dc_num_shards)
             self.torch_compile_unsharded = not self.torch_compile_spatial
+            # Keep communication as an opaque operation in the model graph;
+            # direct P2P lowering remains an advanced custom-mode option.
+            self.torch_compile_spatial_opaque_p2p = self.torch_compile_spatial
 
 
 class RunConfig(Config):

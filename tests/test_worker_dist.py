@@ -31,7 +31,7 @@ from distconv import distconv as distconv_ops
 
 import ScaFFold.utils.distributed as distributed_mod
 import ScaFFold.worker as worker_mod
-from ScaFFold.unet import conv3d, group_norm
+from ScaFFold.unet import _rungs, conv3d, group_norm
 from ScaFFold.utils.evaluate import evaluate
 from ScaFFold.utils.trainer import compute_training_loss_and_dice
 
@@ -52,6 +52,7 @@ def restore_execution_routing(monkeypatch):
                 "_compile_failed",
             ),
         ),
+        (_rungs, ("_TRACE_DCTENSOR_CONVERSION",)),
     ):
         for name in names:
             monkeypatch.setattr(module, name, getattr(module, name))
@@ -430,7 +431,7 @@ def test_activation_checkpointing_flag_reaches_the_model(
     assert model.checkpointing is expected
 
 
-def test_local_compile_wraps_forward_without_changing_checkpoint_keys(
+def test_torch_compile_wraps_forward_without_changing_checkpoint_keys(
     monkeypatch, tiny_config, tiny_dataset
 ):
     calls = []
@@ -445,25 +446,11 @@ def test_local_compile_wraps_forward_without_changing_checkpoint_keys(
         tiny_config,
         tiny_dataset,
         port=29522,
-        config_overrides={
-            "execution_mode": "custom",
-            "torch_compile": 1,
-            "torch_compile_unsharded": 1,
-            "torch_compile_fullgraph": 1,
-        },
+        config_overrides={"execution_mode": "custom", "torch_compile": 1},
     )
 
     model = trainer.model.module
-    assert len(calls) == 1
-    original_forward, compile_kwargs = calls[0]
-    assert original_forward.__self__ is model
-    assert original_forward.__func__ is worker_mod.UNet.forward
-    assert compile_kwargs == {
-        "fullgraph": True,
-        "dynamic": False,
-        "recompile_limit": 64,
-        "backend": ANY,
-    }
+    assert calls == [(model.forward, {"dynamic": False, "recompile_limit": 64})]
     assert all(not name.startswith("_orig_mod.") for name in model.state_dict())
 
 
@@ -706,25 +693,73 @@ def test_unsharded_fullgraph_compiles_one_model_forward(monkeypatch):
     assert model.up_list[-1].forward == original_head_forward
 
 
-def test_native_spatial_compile_rejects_a_selected_triton_convolution(
-    gloo_group_1rank,
-):
-    worker_mod.configure_execution_mode("native-compiled")
+def test_unsharded_fullgraph_can_select_native_outconv(monkeypatch):
+    calls = []
+
+    def fake_compile(forward, **kwargs):
+        calls.append((forward, kwargs))
+        return forward
+
+    monkeypatch.setattr(torch, "compile", fake_compile)
     model = worker_mod.UNet(n_channels=3, n_classes=2, layers=1)
-    strategy = ParallelStrategy((1, 1, 1), (2, 3, 4), device_type="cpu")
-    convolutions = [m for m in model.modules() if isinstance(m, conv3d.FastConv3d)]
-    original_forwards = [m.forward for m in convolutions]
-    # Represent an already-selected Triton module without requiring a GPU.
-    # The CPU metadata warmup leaves its proven-route flag intact.
-    convolutions[0]._triton_ok = True
-    worker_mod.compile_spatial_forward(model, strategy, backend="aot_eager")
-    images = DCTensor.from_shard(torch.randn(1, 3, 4, 4, 4), strategy)
+    original_forward = model.forward
+    state_dict_keys = list(model.state_dict())
+    outconv = model.up_list[-1].conv
+    original_outconv_forward = outconv.forward
+    worker_mod.compile_unsharded_forward(model, fullgraph=True, outconv_native=True)
 
-    with pytest.raises(ValueError, match="cannot include ScaFFold Triton"):
-        model(images)
+    assert calls == [
+        (
+            original_forward,
+            {
+                "fullgraph": True,
+                "dynamic": False,
+                "recompile_limit": 64,
+                "backend": ANY,
+            },
+        )
+    ]
+    assert outconv.forward == outconv._miopen_forward
+    assert outconv.forward != original_outconv_forward
+    assert list(model.state_dict()) == state_dict_keys
 
-    # The rejected route must not partially replace any convolution forward.
-    assert [m.forward for m in convolutions] == original_forwards
+
+def test_unsharded_fullgraph_can_keep_triton_outconv_with_opaque_weight(monkeypatch):
+    calls = []
+
+    def fake_compile(forward, **kwargs):
+        calls.append((forward, kwargs))
+        return forward
+
+    monkeypatch.setattr(torch, "compile", fake_compile)
+    model = worker_mod.UNet(n_channels=3, n_classes=2, layers=1)
+    original_forward = model.forward
+    state_dict_keys = list(model.state_dict())
+    outconv = model.up_list[-1].conv
+    original_outconv_forward = outconv.forward
+    worker_mod.compile_unsharded_forward(
+        model, fullgraph=True, outconv_opaque_weight=True
+    )
+
+    assert calls == [
+        (
+            original_forward,
+            {
+                "fullgraph": True,
+                "dynamic": False,
+                "recompile_limit": 64,
+                "backend": ANY,
+            },
+        )
+    ]
+    assert outconv.forward == original_outconv_forward
+    assert outconv._compile_opaque_weight_gradient is True
+    assert all(
+        not module._compile_opaque_weight_gradient
+        for module in model.modules()
+        if isinstance(module, type(outconv)) and module is not outconv
+    )
+    assert list(model.state_dict()) == state_dict_keys
 
 
 def test_unsharded_fullgraph_loss_and_validation_preserve_gradients(monkeypatch):
@@ -886,3 +921,75 @@ def test_zero_node_count_does_not_divide_by_zero(monkeypatch):
     monkeypatch.setenv("SLURM_NNODES", "0")
 
     assert distributed_mod.get_local_size() == 1
+
+
+def test_native_spatial_compile_rejects_a_selected_triton_convolution(
+    gloo_group_1rank,
+):
+    worker_mod.configure_execution_mode("native-compiled")
+    model = worker_mod.UNet(n_channels=3, n_classes=2, layers=1)
+    strategy = ParallelStrategy((1, 1, 1), (2, 3, 4), device_type="cpu")
+    convolutions = [m for m in model.modules() if isinstance(m, conv3d.FastConv3d)]
+    original_forwards = [m.forward for m in convolutions]
+    # Represent an already-selected Triton module without requiring a GPU.
+    # The CPU metadata warmup leaves its proven-route flag intact.
+    convolutions[0]._triton_ok = True
+    worker_mod.compile_spatial_forward(model, strategy, backend="aot_eager")
+    images = DCTensor.from_shard(torch.randn(1, 3, 4, 4, 4), strategy)
+
+    with pytest.raises(ValueError, match="cannot include ScaFFold Triton"):
+        model(images)
+
+    # The rejected route must not partially replace any convolution forward.
+    assert [m.forward for m in convolutions] == original_forwards
+
+
+@pytest.mark.parametrize(
+    "mode, override, expected",
+    [
+        ("native-compiled", None, True),
+        ("triton-compiled", None, False),
+        ("custom", False, True),
+        ("custom", None, False),
+        ("custom", True, False),
+    ],
+)
+def test_spatial_compilation_dispatch_preserves_experimental_route(
+    monkeypatch, mode, override, expected
+):
+    monkeypatch.setattr(conv3d, "_triton_override", override)
+    config = SimpleNamespace(
+        execution_mode=mode,
+        torch_compile_spatial_opaque_p2p=True,
+        torch_compile_outconv_native=False,
+        torch_compile_outconv_opaque_weight=False,
+    )
+    assert worker_mod._use_native_spatial_compilation(config) is expected
+
+
+def test_native_spatial_dispatch_rejects_raw_p2p(monkeypatch):
+    monkeypatch.setattr(conv3d, "_triton_override", False)
+    config = SimpleNamespace(
+        execution_mode="custom",
+        torch_compile_spatial_opaque_p2p=False,
+        torch_compile_outconv_native=False,
+        torch_compile_outconv_opaque_weight=False,
+    )
+    with pytest.raises(ValueError, match="raw P2P is unsupported"):
+        worker_mod._use_native_spatial_compilation(config)
+
+
+@pytest.mark.parametrize(
+    "option", ["torch_compile_outconv_native", "torch_compile_outconv_opaque_weight"]
+)
+def test_native_spatial_dispatch_rejects_outconv_overrides(monkeypatch, option):
+    monkeypatch.setattr(conv3d, "_triton_override", False)
+    config = SimpleNamespace(
+        execution_mode="custom",
+        torch_compile_spatial_opaque_p2p=True,
+        torch_compile_outconv_native=False,
+        torch_compile_outconv_opaque_weight=False,
+    )
+    setattr(config, option, True)
+    with pytest.raises(ValueError, match="OutConv overrides are unsupported"):
+        worker_mod._use_native_spatial_compilation(config)

@@ -37,11 +37,14 @@ train_from_scratch: 1              # If 1, delete existing train stats and check
 torch_amp: 1                       # If 1, use mixed precision in training.
 # Advanced compilation controls: honored only with execution_mode: custom.
 # Named presets determine all torch_compile* values from the mode and shard layout.
-# Compiled presets use the full local U-Net graph, DistConv halo exchange, and eager loss.
-torch_compile: 0                   # If 1, compile the U-Net through the unsharded or spatial local-tensor route before DDP wrapping.
-torch_compile_fullgraph: 0         # If 1 with a local compilation route, compile the complete U-Net forward graph. Required for spatial compilation.
+# Compiled presets use the full local U-Net graph, opaque spatial P2P, and eager loss.
+torch_compile: 0                   # If 1, compile the U-Net forward pass before DDP wrapping.
+torch_compile_fullgraph: 0         # If 1 with torch_compile, request one full U-Net forward graph; experimental and may fail during backward compilation.
+torch_compile_outconv_native: 0    # If 1 with fullgraph and a local compilation route, use native Conv3d for the output convolution to avoid an Inductor backward failure.
+torch_compile_outconv_opaque_weight: 0 # If 1 with fullgraph and a local compilation route, keep Triton OutConv and expose its weight gradient as an opaque op.
 torch_compile_unsharded: 0         # If 1 with torch_compile, compile on local tensors; blocks by default, whole model when torch_compile_fullgraph is 1. All dc_num_shards must be 1.
-torch_compile_spatial: 0           # If 1 with fullgraph, compile the complete U-Net on local spatial shards using DistConv halo exchange.
+torch_compile_spatial: 0           # If 1 with fullgraph, compile the complete U-Net on local spatial shards, including halo exchanges. The compiled P2P route requires TORCHDYNAMO_ENABLE_P2P_COMPILATION=1 before launch.
+torch_compile_spatial_opaque_p2p: 0 # Experimental Triton spatial transport: 0=raw P2P, 1=opaque. Custom native spatial compilation requires 1; native-compiled sets it automatically.
 torch_compile_loss: 0              # If 1 with a local compilation route, compile CE/Dice and spatial reductions with the full model, or separately after unsharded compiled blocks.
 framework: "torch"                 # The DL framework to train with. Only valid option for now is "torch".
 checkpoint_dir: "checkpoints"      # Subfolder in which to save training checkpoints.

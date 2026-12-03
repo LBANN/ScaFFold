@@ -128,7 +128,7 @@ def _fake_mesh(monkeypatch, agreed):
     """A fake process group whose ``all_reduce`` answers ``agreed``.
 
     ``P2POp`` needs a real group to be constructed, so it is recorded instead,
-    and ``batch_isend_irecv`` posts nothing: the receive buffers stay zero, so
+    and ``batch_isend_irecv`` fills receive buffers with simulated zeros, so
     the exchanged tensor equals the module's own zero padding and
     :func:`_padded_reference` is an exact reference.  Returns the votes seen
     and the ops posted.
@@ -144,7 +144,15 @@ def _fake_mesh(monkeypatch, agreed):
 
     monkeypatch.setattr(dist, "all_reduce", _all_reduce)
     monkeypatch.setattr(dist, "P2POp", _FakeP2POp)
-    monkeypatch.setattr(dist, "batch_isend_irecv", lambda ops: posted.extend(ops) or [])
+
+    def _batch_isend_irecv(ops):
+        posted.extend(ops)
+        for op in ops:
+            if op.op is dist.irecv:
+                op.tensor.zero_()
+        return []
+
+    monkeypatch.setattr(dist, "batch_isend_irecv", _batch_isend_irecv)
     return votes, posted
 
 
@@ -471,14 +479,14 @@ def test_a_kernel_failure_after_the_halo_falls_back_without_exchanging_twice(
 
     mine, theirs = [], []
 
-    def _adapter_exchange(tensor, strategy, dim_index, dim, halo):
+    def _adapter_exchange(tensor, strategy, dim_index, dim, halo, opaque_p2p=False):
         mine.append(dim)
         slab = torch.zeros_like(tensor.narrow(dim, 0, halo))
         return torch.cat([slab, tensor, slab], dim=dim).contiguous(
             memory_format=_CHANNELS_LAST
         )
 
-    def _adapter_backward(grad, strategy, dim_index, dim, halo):
+    def _adapter_backward(grad, strategy, dim_index, dim, halo, opaque_p2p=False):
         return grad.narrow(dim, halo, grad.size(dim) - 2 * halo)
 
     def _distconv_exchange(tensor, halo_size, strategy, dim_index, is_periodic=False):
