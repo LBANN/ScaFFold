@@ -222,7 +222,7 @@ class BaseTrainer:
         )
         if num_workers > 0:
             loader_args["persistent_workers"] = True
-            loader_args["prefetch_factor"] = 2
+            loader_args["prefetch_factor"] = 1
         self.log.debug(
             f"dataloader num_workers={loader_args['num_workers']}, prefetch_factor={loader_args.get('prefetch_factor')}, persistent_workers={loader_args.get('persistent_workers', False)}, os.cpu_count()={os.cpu_count()}, self.world_size={self.world_size} "
         )
