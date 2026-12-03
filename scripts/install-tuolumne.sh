@@ -13,4 +13,4 @@ python -m pip install --no-deps --no-index \
 # ScaFFold's base dependencies and PyTorch's non-ROCm Python dependencies
 python -m pip install --no-binary=mpi4py -e '.[torch]'
 
-python -m pip install --no-deps "distconv @ git+https://github.com/LBANN/DistConv.git@084b20a"
+python -m pip install --no-deps "distconv @ git+https://github.com/LBANN/DistConv.git@e1ac727e5c73f0501d82401de8d72f4233bb490e"

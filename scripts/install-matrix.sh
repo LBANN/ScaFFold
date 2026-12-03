@@ -10,4 +10,4 @@ python -m pip install --extra-index-url https://download.pytorch.org/whl/cu132 '
 
 # ScaFFold's shared dependencies come from pyproject.toml.
 python -m pip instal --no-binary=mpi4py -e .
-python -m pip install --no-deps 'distconv @ git+https://github.com/LBANN/DistConv.git@084b20a'
+python -m pip install --no-deps 'distconv @ git+https://github.com/LBANN/DistConv.git@e1ac727e5c73f0501d82401de8d72f4233bb490e'
