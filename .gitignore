@@ -167,3 +167,6 @@ cython_debug/
 # Use wildcards as well
 *~
 *.o
+
+# RCCL network plugin build (scripts/build-rccl-net-plugin.sh)
+.rccl-net-plugin/

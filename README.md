@@ -38,11 +38,16 @@ The model is trained from a random initialization until convergence, which is de
         1. `ml cuda/13.1.1 gcc/13.3.1 mvapich2/2.3.7`
         1. `export LD_LIBRARY_PATH=/usr/lib64:$LD_LIBRARY_PATH`
     - ROCm (tuolumne):
-        1. `ml cce/21.0.2 cray-mpich/9.1.0 rocm/7.2.1 rccl/fast-env-slows-mpi`
+        1. `ml cce/21.0.4 cray-mpich/9.1.0 rocm/10.2 rccl/fast-env-slows-mpi`
+        1. `export LD_LIBRARY_PATH=$ROCM_PATH/lib/rocm_sysdeps/lib:$LD_LIBRARY_PATH` (the `rocm/10.2` module does not add the vendored libraries torch needs; without this `torchrun-hpc` reports "PyTorch is not installed")
 
 1. Install the benchmark in the python venv:
     - CUDA: `bash scripts/install-matrix.sh`
     - ROCm: `bash scripts/install-tuolumne.sh`
+
+1. (ROCm only) Build the RCCL libfabric network plugin for the loaded ROCm. No prebuilt plugin exists for `rocm/10.2` (prebuilt ones under `/collab/usr/global/tools/rccl/` cover up to 7.14):  
+    `bash scripts/build-rccl-net-plugin.sh`  
+    This installs `.rccl-net-plugin/rocm-10.2/lib/librccl-net.so`, which `scripts/scaffold-tuolumne.job` points `NCCL_NET_PLUGIN` at. To use a different ROCm, load that module and edit the module line in `scripts/build-rccl-net-plugin.sh` and the plugin path in the job script.
 
 
 ## Running the benchmark

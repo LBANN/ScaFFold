@@ -68,7 +68,7 @@ dependencies = [
 requires-python = ">=3.10"
 
 [project.optional-dependencies]
-# Python dependencies of PyTorch installed with --no-deps in the ROCm 7.14 script.
+# Python dependencies of PyTorch installed with --no-deps in the ROCm install script.
 torch = [
   "filelock",
   "typing-extensions",
